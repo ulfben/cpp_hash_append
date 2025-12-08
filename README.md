@@ -131,28 +131,52 @@ The only requirement is that your algorithm satisfies the `HashAlgorithm` concep
 
 ---
 
-## Goals
-
-This library aims to be:
-
-* **simple**: understandable in a single pass
-* **safe**: constexpr-friendly where possible
-* **extensible**: easy opt-in for custom types
-* **predictable**: stable hashing rules across platforms
-
----
-
 ## Limitations
 
 * Full `constexpr` hashing is not yet possible because the implementation still uses byte-level access via `void*` (not permitted in constant evaluation).
 
+---
+
 ### Additional header: `string_hash.hpp`
 
-This repository also provides a tiny standalone FNV-1a string hashing helper.
-It is independent of the `hash_append` framework and useful when you need a
-compile-time hash of a string literal:
+This repository also provides a tiny standalone FNV-1a string hashing helper. It is independent of the `hash_append` framework and useful when you need a compile-time hash of a string literal:
 
 ```cpp
 using namespace std::string_view_literals;
-
 static_assert("hello"_hash == "hello"_hash);
+```
+
+It is a `constexpr` implementation of the [FNV-1a (Fowler–Noll–Vo) hash algorithm](https://en.wikipedia.org/wiki/Fowler%E2%80%93Noll%E2%80%93Vo_hash_function), with a convenient string literal operator. Fast string hashing is useful for:
+
+* Replacing slow string comparisons with fast integer comparisons
+* Generating compile-time seeds for PRNGs from string literals (e.g. `auto seed = "my game seed"_hash;`)
+* Creating deterministic hashes for game content when you need reproducible numbers
+
+The implementation is \~30 lines of code and provides:
+
+* Explicit constructor: `string_hash("some text")`
+* String literal operator: `"some text"_hash`
+* Full comparison operators for use as keys in STL containers
+
+You can also generate deterministic but unique seeds at compile time using macro expansions:
+
+```cpp
+// File/line information
+constexpr auto file_seed = __FILE__"_hash";                   // full path of current source file
+constexpr auto line_seed = std::string{__FILE__}.append(__LINE__, '_')_hash; // file+line number
+
+// Date/time of compilation
+constexpr auto time_seed = __DATE__ " " __TIME__"_hash";      // "Mar 18 2024 15:30:45"
+
+// Function information (compiler-dependent)
+constexpr auto func_seed = __FUNCTION__"_hash";               // current function name
+constexpr auto pretty_func = __PRETTY_FUNCTION__"_hash";      // detailed function info including namespace/templates
+```
+
+Commonly useful for game development:
+
+* `__FILE__ + __LINE__` → per-location seeds
+* `__DATE__ + __TIME__` → per-compilation seeds
+* `__FUNCTION__`        → function-specific seeds
+
+---
