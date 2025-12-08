@@ -145,4 +145,14 @@ This library aims to be:
 ## Limitations
 
 * Full `constexpr` hashing is not yet possible because the implementation still uses byte-level access via `void*` (not permitted in constant evaluation).
-* Different backends may produce incompatible results. This is intentional; no stability guarantee is made across algorithms.
+
+### Additional header: `string_hash.hpp`
+
+This repository also provides a tiny standalone FNV-1a string hashing helper.
+It is independent of the `hash_append` framework and useful when you need a
+compile-time hash of a string literal:
+
+```cpp
+using namespace std::string_view_literals;
+
+static_assert("hello"_hash == "hello"_hash);
