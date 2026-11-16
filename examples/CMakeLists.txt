@@ -1,0 +1,3 @@
+add_executable(hash_append_example custom_type.cpp)
+target_link_libraries(hash_append_example PRIVATE cpp_hash_append::cpp_hash_append)
+set_target_properties(hash_append_example PROPERTIES CXX_EXTENSIONS OFF)
