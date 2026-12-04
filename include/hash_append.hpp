@@ -35,18 +35,15 @@ namespace hash {
 // Examples of how to write hash function overloads and teach any type to hash
 //-----------------------------------------------------------------------------
 
-    // Hash overload for all arithmetic types (integers, floating point)
-    // Simply passes the raw bytes of the value to the hasher
+    // Hash arithmetic values, encoding bool as one normalized byte.
     template<class Hasher, typename T> requires std::is_arithmetic_v<T>
     constexpr void hash_append(Hasher& h, T n) noexcept{
-        h(&n, sizeof(n));
-    }
-
-    // Specialization for bool, using a single byte rather than sizeof(bool) which might be larger
-    template<class Hasher>
-    constexpr void hash_append(Hasher& h, bool b) noexcept{
-        const unsigned char byte = b ? 1 : 0;
-        h(&byte, 1);
+        if constexpr(std::same_as<T, bool>){
+            const unsigned char byte = n ? 1 : 0;
+            h(&byte, 1);
+        } else{
+            h(&n, sizeof(n));
+        }
     }
 
     // enums
@@ -102,10 +99,10 @@ namespace hash {
         }
     }
 
-    // std::filesystem::path
-    template<class Hasher>
-    constexpr void hash_append(Hasher& h, const std::filesystem::path& path) noexcept{
-        hash_append(h, path.native());
+    // Use the standard library's equality-compatible path hash.
+    template<class Hasher, std::same_as<std::filesystem::path> Path>
+    void hash_append(Hasher& h, const Path& path) noexcept{
+        hash_append(h, std::filesystem::hash_value(path));
     }
 
     // Hash overload for contiguous containers using std::span
@@ -113,6 +110,9 @@ namespace hash {
     template<class Hasher, typename T>
     constexpr void hash_append(Hasher& h, std::span<const T> data) noexcept{
         hash_append(h, data.size()); //size prefix to disambiguate "aa"+"a" from "aaa"
+        if(data.empty()){
+            return;
+        }
         if constexpr(std::is_trivially_copyable_v<T>){
             h(data.data(), data.size() * sizeof(T)); // For trivial types, hash the entire span at once
         } else{
@@ -140,6 +140,20 @@ namespace hash {
     template<class Hasher, typename CharT, typename Traits>
     constexpr void hash_append(Hasher& h, std::basic_string_view<CharT, Traits> sv) noexcept{
         hash_append(h, std::span<const CharT>{sv});
+    }
+
+    template<class Hasher, typename CharT, typename Traits, typename Allocator>
+    constexpr void hash_append(Hasher& h, const std::basic_string<CharT, Traits, Allocator>& text) noexcept{
+        hash_append(h, std::basic_string_view<CharT, Traits>{text.data(), text.size()});
+    }
+
+    template<class Hasher, typename CharT, std::size_t N>
+        requires (std::same_as<CharT, char> || std::same_as<CharT, wchar_t> ||
+                  std::same_as<CharT, char8_t> || std::same_as<CharT, char16_t> ||
+                  std::same_as<CharT, char32_t>)
+    constexpr void hash_append(Hasher& h, const CharT (&text)[N]) noexcept{
+        const auto size = text[N - 1] == CharT{} ? N - 1 : N;
+        hash_append(h, std::basic_string_view<CharT>{text, size});
     }
 
     /**
