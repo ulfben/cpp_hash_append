@@ -26,6 +26,12 @@ The hasher accumulates state. `current()` reads that state, `finalize()` asks th
 algorithm for its result, and `reset()` starts over. Each string or span includes
 its length, so `"aaa"sv` and the two arguments `"a"sv, "aa"sv` hash differently.
 
+String literals, `std::string`, and `std::string_view` hash alike when they
+contain the same characters. Character arrays omit one final null terminator
+and preserve embedded nulls. Use an explicit string view for a character
+pointer or to supply an exact length. Paths append the standard library's
+`std::filesystem::hash_value` result, which can vary across implementations.
+
 With CMake, use the interface target from an existing project:
 
 ```cmake
@@ -128,8 +134,8 @@ earlier implementation remains available in Git history.
 - Make byte access work during constant evaluation. The current `void*` byte
   path prevents value hashing in `constexpr` contexts.
 - Review the standard-library overloads. In particular, vector allocator
-  deduction, filesystem path strings, and null smart pointers need work.
-- Review empty spans and raw object representations, including padding,
+  deduction and null smart pointers need work.
+- Review raw object representations, including padding,
   floating-point equality, and platform-dependent byte order and sizes. Hash
   values should not yet be treated as a portable storage format.
 

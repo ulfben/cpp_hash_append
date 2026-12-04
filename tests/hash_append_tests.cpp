@@ -100,6 +100,47 @@ TEST(HashAppend, StringViewUsesACharacterSpan) {
     EXPECT_EQ(hash::Hasher(text).current(), hash::Hasher(std::span<const char>{text}).current());
 }
 
+template<class T>
+concept CanAppend = requires(hash::fn1va& sink, const T& value) {
+    hash::hash_append(sink, value);
+};
+
+static_assert(!CanAppend<const char*>);
+static_assert(!CanAppend<int*>);
+
+TEST(HashAppend, StringLiteralsAndArraysUseTheirContents) {
+    EXPECT_EQ(hash::Hasher("a").current(), hash::Hasher("a"sv).current());
+    EXPECT_EQ(hash::Hasher("b").current(), hash::Hasher("b"sv).current());
+    EXPECT_EQ(hash::Hasher("a\0b").current(), hash::Hasher("a\0b"sv).current());
+    EXPECT_EQ(hash::Hasher(L"hello").current(), hash::Hasher(L"hello"sv).current());
+    EXPECT_EQ(hash::Hasher(u8"hello").current(), hash::Hasher(u8"hello"sv).current());
+    EXPECT_EQ(hash::Hasher(u"hello").current(), hash::Hasher(u"hello"sv).current());
+    EXPECT_EQ(hash::Hasher(U"hello").current(), hash::Hasher(U"hello"sv).current());
+
+    const char array[]{'a', 'b'};
+    EXPECT_EQ(hash::Hasher(array).current(), hash::Hasher("ab"sv).current());
+}
+
+TEST(HashAppend, OwningStringsHashLikeViews) {
+    EXPECT_EQ(hash::Hasher(std::string("a\0b", 3)).current(), hash::Hasher("a\0b"sv).current());
+    EXPECT_EQ(hash::Hasher(std::wstring(L"hello")).current(), hash::Hasher(L"hello"sv).current());
+}
+
+TEST(HashAppend, EmptyStringsAndSpansAppendOnlyTheLength) {
+    const auto expected = hash::Hasher(std::size_t{0}).current();
+    EXPECT_EQ(hash::Hasher("").current(), expected);
+    EXPECT_EQ(hash::Hasher(std::string{}).current(), expected);
+    EXPECT_EQ(hash::Hasher(std::string_view{}).current(), expected);
+    EXPECT_EQ(hash::Hasher(std::span<const int>{}).current(), expected);
+}
+
+TEST(HashAppend, EqualPathsHashAlikeWithDifferentSeparatorSpellings) {
+    const std::filesystem::path path("dir/file");
+    const std::filesystem::path repeated_separator("dir//file");
+    ASSERT_EQ(path, repeated_separator);
+    EXPECT_EQ(hash::Hasher(path).current(), hash::Hasher(repeated_separator).current());
+}
+
 class Record {
     int id = 42;
     std::string_view name = "example";
