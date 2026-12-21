@@ -33,6 +33,12 @@
 #include <vector>
 
 namespace hash {
+    namespace detail {
+        // Define recursive dispatch after all built-in overloads are visible.
+        template<class Hasher, typename T>
+        constexpr void append_value(Hasher& h, const T& value) noexcept;
+    }
+
 //-----------------------------------------------------------------------------
 // Examples of how to write hash function overloads and teach any type to hash
 //-----------------------------------------------------------------------------
@@ -56,6 +62,10 @@ namespace hash {
                      (bits == 64 && limits::digits == 53 && limits::max_exponent == 1024) ||
                      (bits == 128 && limits::digits == 113 && limits::max_exponent == 16384)),
                     "Hashing this floating-point representation is not supported");
+                // Positive and negative zero compare equal but have different bits.
+                if(n == T{0}){
+                    n = T{0};
+                }
             }
             const auto bytes = std::bit_cast<std::array<std::byte, sizeof(T)>>(n);
             h.append_bytes(bytes);
@@ -65,21 +75,21 @@ namespace hash {
     // enums
     template<class Hasher, typename E> requires std::is_enum_v<E>
     constexpr void hash_append(Hasher& h, E e) noexcept{
-        hash_append(h, std::to_underlying(e));
+        detail::append_value(h, std::to_underlying(e));
     }
 
     // std::pair
     template<class Hasher, typename T1, typename T2>
     constexpr void hash_append(Hasher& h, const std::pair<T1, T2>& p) noexcept{
-        hash_append(h, p.first);
-        hash_append(h, p.second);
+        detail::append_value(h, p.first);
+        detail::append_value(h, p.second);
     }
 
     // std::tuple
     template<class Hasher, typename... Types>
     constexpr void hash_append(Hasher& h, const std::tuple<Types...>& t) noexcept{
         std::apply([&h](const auto&... args){
-            (hash_append(h, args), ...);
+            (detail::append_value(h, args), ...);
             }, t);
     }
 
@@ -88,9 +98,9 @@ namespace hash {
     template<class Hasher, typename T>
     constexpr void hash_append(Hasher& h, const std::optional<T>& opt) noexcept{
         const bool has_value = opt.has_value();
-        hash_append(h, has_value);
+        detail::append_value(h, has_value);
         if(has_value){
-            hash_append(h, *opt);
+            detail::append_value(h, *opt);
         }
     }
 
@@ -99,9 +109,9 @@ namespace hash {
     template<class Hasher, typename... Types>
     constexpr void hash_append(Hasher& h, const std::variant<Types...>& v) noexcept{
         const std::size_t idx = v.index();
-        hash_append(h, idx);
+        detail::append_value(h, idx);
         std::visit([&h](const auto& value){
-            hash_append(h, value);
+            detail::append_value(h, value);
             }, v);
     }
 
@@ -109,23 +119,23 @@ namespace hash {
     template<class Hasher, typename T, typename Deleter>
     constexpr void hash_append(Hasher& h, const std::unique_ptr<T, Deleter>& ptr) noexcept{
         if(ptr){
-            hash_append(h, *ptr);
+            detail::append_value(h, *ptr);
         } else{
-            hash_append(h, nullptr);
+            detail::append_value(h, nullptr);
         }
     }
 
     // Use the standard library's equality-compatible path hash.
     template<class Hasher, std::same_as<std::filesystem::path> Path>
     void hash_append(Hasher& h, const Path& path) noexcept{
-        hash_append(h, std::filesystem::hash_value(path));
+        detail::append_value(h, std::filesystem::hash_value(path));
     }
 
     // Hash overload for contiguous containers using std::span
     // Works with any contiguous container (array, vector, string, etc.)
     template<class Hasher, typename T>
     constexpr void hash_append(Hasher& h, std::span<const T> data) noexcept{
-        hash_append(h, data.size()); //size prefix to disambiguate "aa"+"a" from "aaa"
+        detail::append_value(h, data.size()); //size prefix to disambiguate "aa"+"a" from "aaa"
         if(data.empty()){
             return;
         }
@@ -141,7 +151,7 @@ namespace hash {
                 }
             }
             for(const auto& elem : data){
-                hash_append(h, elem);
+                detail::append_value(h, elem);
             }
         }
     }
@@ -150,25 +160,25 @@ namespace hash {
     // std::array
     template<class Hasher, typename T, std::size_t N>
     constexpr void hash_append(Hasher& h, const std::array<T, N>& arr) noexcept{
-        hash_append(h, std::span<const T>{arr});
+        detail::append_value(h, std::span<const T>{arr});
     }
 
     // std::vector
     template<class Hasher, typename T, typename Allocator>
     constexpr void hash_append(Hasher& h, const std::vector<T>& vec) noexcept{
-        hash_append(h, std::span<const T>{vec});
+        detail::append_value(h, std::span<const T>{vec});
     }
 
     // all specialization of basic_string_view
     // such as string_view, wstring_view, u8string_view, u16string_view, etc
     template<class Hasher, typename CharT, typename Traits>
     constexpr void hash_append(Hasher& h, std::basic_string_view<CharT, Traits> sv) noexcept{
-        hash_append(h, std::span<const CharT>{sv});
+        detail::append_value(h, std::span<const CharT>{sv});
     }
 
     template<class Hasher, typename CharT, typename Traits, typename Allocator>
     constexpr void hash_append(Hasher& h, const std::basic_string<CharT, Traits, Allocator>& text) noexcept{
-        hash_append(h, std::basic_string_view<CharT, Traits>{text.data(), text.size()});
+        detail::append_value(h, std::basic_string_view<CharT, Traits>{text.data(), text.size()});
     }
 
     template<class Hasher, typename CharT, std::size_t N>
@@ -177,7 +187,17 @@ namespace hash {
                   std::same_as<CharT, char32_t>)
     constexpr void hash_append(Hasher& h, const CharT (&text)[N]) noexcept{
         const auto size = text[N - 1] == CharT{} ? N - 1 : N;
-        hash_append(h, std::basic_string_view<CharT>{text, size});
+        detail::append_value(h, std::basic_string_view<CharT>{text, size});
+    }
+
+    namespace detail {
+        template<class Hasher, typename T>
+        constexpr void append_value(Hasher& h, const T& value) noexcept{
+            // Ordinary lookup sees the complete library overload set, while
+            // ADL finds custom overloads in the value's associated namespaces.
+            using hash::hash_append;
+            hash_append(h, value);
+        }
     }
 
     /**
@@ -250,7 +270,7 @@ namespace hash {
         // Variadic constructor that immediately hashes all arguments
         template<typename... Args>
         constexpr explicit Hasher(const Args&... args) noexcept{
-            (hash_append(hasher, args), ...);
+            (detail::append_value(hasher, args), ...);
         }
 
         /**
@@ -259,7 +279,7 @@ namespace hash {
          */
         template<typename... Args>
         constexpr result_type operator()(const Args&... args) noexcept{
-            (hash_append(hasher, args), ...);
+            (detail::append_value(hasher, args), ...);
             return current();
         }
 

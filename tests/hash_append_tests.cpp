@@ -64,6 +64,33 @@ TEST(Hasher, BooleanUsesOneNormalizedByte) {
 static_assert(hash::Hasher(false).finalize() == 0xaf63bd4c8601b7dfULL);
 static_assert(hash::Hasher(true).finalize() == 0xaf63bc4c8601b62cULL);
 
+static_assert(hash::Hasher(-0.0f).finalize() == hash::Hasher(0.0f).finalize());
+static_assert(hash::Hasher(-0.0).finalize() == hash::Hasher(0.0).finalize());
+static_assert(hash::Hasher(std::array{1.25, -0.0}).finalize() ==
+              hash::Hasher(std::array{1.25, 0.0}).finalize());
+
+TEST(HashAppend, FloatingPointSignedZerosHashAlike) {
+    EXPECT_EQ(hash::Hasher(-0.0f).finalize(), hash::Hasher(0.0f).finalize());
+    EXPECT_EQ(hash::Hasher(-0.0).finalize(), hash::Hasher(0.0).finalize());
+
+    const std::array positive{1.25f, 0.0f, -2.5f};
+    const std::array negative{1.25f, -0.0f, -2.5f};
+    ASSERT_EQ(positive, negative);
+    EXPECT_EQ(hash::Hasher(positive).finalize(), hash::Hasher(negative).finalize());
+    EXPECT_EQ(hash::Hasher(std::span<const float>{positive}).finalize(),
+              hash::Hasher(std::span<const float>{negative}).finalize());
+}
+
+TEST(HashAppend, NonzeroFloatingPointValuesKeepTheirRepresentation) {
+    const std::array values{1.25, -1.25, std::numeric_limits<double>::denorm_min(),
+                            std::numeric_limits<double>::infinity(),
+                            -std::numeric_limits<double>::infinity()};
+    for (const auto& value : values) {
+        const auto expected = hash::fn1va(std::as_bytes(std::span{&value, 1})).finalize();
+        EXPECT_EQ(hash::Hasher(value).finalize(), expected);
+    }
+}
+
 enum class Answer : std::uint16_t { yes = 42 };
 
 TEST(HashAppend, EnumUsesUnderlyingValue) {
@@ -202,6 +229,32 @@ TEST(HashAppend, CustomTypesInRangesUseTheirAppendOverloads) {
     EXPECT_EQ(hash::Hasher(records).finalize(), expected);
 }
 
+namespace model {
+    struct Key {
+        int id;
+        int cached_value;
+
+        constexpr bool operator==(const Key& other) const noexcept {
+            return id == other.id;
+        }
+
+        template<class Hasher>
+        friend constexpr void hash_append(Hasher& h, const Key& key) noexcept {
+            using hash::hash_append;
+            hash_append(h, key.id);
+        }
+    };
+}
+
+TEST(HashAppend, EqualCustomValuesInRangesCanDifferInIgnoredFields) {
+    static_assert(std::is_trivially_copyable_v<model::Key>);
+    const std::array left{model::Key{42, 1}};
+    const std::array right{model::Key{42, 2}};
+    ASSERT_EQ(left, right);
+    EXPECT_EQ(hash::Hasher(left).finalize(), hash::Hasher(right).finalize());
+    EXPECT_EQ(hash::Hasher(left).finalize(), hash::Hasher(std::size_t{1}, 42).finalize());
+}
+
 // A deliberately different backend makes accidental use of FNV-1a observable.
 struct ByteCounter {
     using result_type = std::size_t;
@@ -226,6 +279,35 @@ TEST(Hasher, UsesTheSelectedAlgorithmForAllOperations) {
     hasher.reset();
     EXPECT_EQ(hasher.current(), 0U);
     EXPECT_EQ(hasher(Record{}), sizeof(int) + sizeof(std::size_t) + "example"sv.size());
+}
+
+// ByteCounter is deliberately outside namespace hash. The built-in overloads
+// must remain available when dispatching recursively through a different backend.
+static_assert(hash::Hasher<ByteCounter>(std::pair{42, "abc"sv}).current() ==
+              sizeof(int) + sizeof(std::size_t) + 3);
+
+TEST(Hasher, CustomAlgorithmHashesNestedStandardTypesAndAdlOverloads) {
+    using Counter = hash::Hasher<ByteCounter>;
+    const auto nested = std::tuple{
+        std::pair{42, std::string("abc")},
+        std::optional{std::array{"def"sv, "gh"sv}},
+        std::variant<int, std::string_view>{"ij"sv},
+        std::array{model::Key{7, 100}, model::Key{8, 200}}
+    };
+
+    // Pair members, optional presence flag and array length, variant index,
+    // followed by the custom array's length and the two keys' IDs.
+    const auto expected = Counter(42, "abc"sv, true, std::size_t{2}, "def"sv, "gh"sv,
+                                  std::size_t{1}, "ij"sv, std::size_t{2}, 7, 8).finalize();
+    EXPECT_EQ(Counter(nested).finalize(), expected);
+
+    Counter incremental;
+    EXPECT_EQ(incremental(nested), Counter(nested).current());
+    EXPECT_EQ(incremental.finalize(), expected);
+
+    constexpr std::array keys{std::optional{model::Key{7, 100}},
+                              std::optional{model::Key{8, 200}}};
+    static_assert(Counter(keys).current() == sizeof(std::size_t) + 2 * (1 + sizeof(int)));
 }
 
 TEST(Integration, HeaderWorksInMultipleTranslationUnits) {
