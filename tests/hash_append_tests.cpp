@@ -1,6 +1,7 @@
 #include <hash_append.hpp>
 
 #include <gtest/gtest.h>
+#include <filesystem>
 #include <memory_resource>
 #include <stdexcept>
 #include <unordered_map>
@@ -111,6 +112,43 @@ TEST(Hasher, BooleanUsesOneNormalizedByte) {
 static_assert(hash::Hasher(false).finalize() == 0xaf63bd4c8601b7dfULL);
 static_assert(hash::Hasher(true).finalize() == 0xaf63bc4c8601b62cULL);
 
+// Goldens calculated independently from the specified little-endian bytes.
+static_assert(hash::Hasher(42).finalize() == 0xff3add6b3789daefULL);
+static_assert(hash::Hasher(42L).finalize() == 0xff3add6b3789daefULL);
+static_assert(hash::Hasher(std::uint64_t{42}).finalize() == 0xff3add6b3789daefULL);
+static_assert(hash::Hasher(std::size_t{42}).finalize() == 0xff3add6b3789daefULL);
+static_assert(hash::Hasher(-42).finalize() == 0xeeb07d2ce8108904ULL);
+static_assert(hash::Hasher(std::uint64_t{0x0123456789abcdef}).finalize() == 0x37eb3f3347761c55ULL);
+static_assert(hash::Hasher(static_cast<char>(0xff)).finalize() == 0xaf64724c8602eb6eULL);
+static_assert(hash::Hasher(std::byte{0xff}).finalize() == 0xaf64724c8602eb6eULL);
+static_assert(hash::Hasher("hello").finalize() == 0xff7a61ff11320f78ULL);
+static_assert(hash::Hasher(u8"\u00e9").finalize() == 0x9da030d329b9ed5fULL);
+static_assert(hash::Hasher(u"\u03a9").finalize() == 0x4f2cb9c89bf2cafcULL);
+static_assert(hash::Hasher(U"\u03a9").finalize() == 0xe84c434ed9d7f65cULL);
+static_assert(hash::Hasher(L"\u03a9").finalize() == 0xe84c434ed9d7f65cULL);
+static_assert(hash::Hasher(42, "hello").finalize() == 0x11656c677a95c8a2ULL);
+static_assert(hash::Hasher(std::array{1, 2, 3}).finalize() == 0xb981081392b03a26ULL);
+
+TEST(PortableEncoding, NumericWidthsAndRangeFastPathMatchGoldens) {
+    const std::int32_t negative = -42;
+    const long positive = 42;
+    EXPECT_EQ(hash::Hasher(negative).finalize(), 0xeeb07d2ce8108904ULL);
+    EXPECT_EQ(hash::Hasher(positive).finalize(), 0xff3add6b3789daefULL);
+    const std::array<std::int32_t, 3> narrow{1, 2, 3};
+    const std::array<std::uint64_t, 3> wide{1, 2, 3};
+    EXPECT_EQ(hash::Hasher(narrow).finalize(), 0xb981081392b03a26ULL);
+    EXPECT_EQ(hash::Hasher(wide).finalize(), 0xb981081392b03a26ULL);
+    EXPECT_EQ(hash::Hasher(std::vector<int>{1, 2, 3}).finalize(), 0xb981081392b03a26ULL);
+}
+
+TEST(PortableEncoding, TextAndCompositeValuesMatchGoldens) {
+    const std::string hello = "hello";
+    const std::u8string utf8 = u8"\u00e9";
+    EXPECT_EQ(hash::Hasher(hello).finalize(), 0xff7a61ff11320f78ULL);
+    EXPECT_EQ(hash::Hasher(utf8).finalize(), 0x9da030d329b9ed5fULL);
+    EXPECT_EQ(hash::Hasher(std::pair{42L, hello}).finalize(), 0x11656c677a95c8a2ULL);
+}
+
 static_assert(hash::Hasher(-0.0f).finalize() == hash::Hasher(0.0f).finalize());
 static_assert(hash::Hasher(-0.0).finalize() == hash::Hasher(0.0).finalize());
 static_assert(hash::Hasher(std::array{1.25, -0.0}).finalize() ==
@@ -128,20 +166,29 @@ TEST(HashAppend, FloatingPointSignedZerosHashAlike) {
               hash::Hasher(std::span<const float>{negative}).finalize());
 }
 
-TEST(HashAppend, NonzeroFloatingPointValuesKeepTheirRepresentation) {
-    const std::array values{1.25, -1.25, std::numeric_limits<double>::denorm_min(),
-                            std::numeric_limits<double>::infinity(),
-                            -std::numeric_limits<double>::infinity()};
-    for (const auto& value : values) {
-        const auto expected = hash::fnv1a(std::as_bytes(std::span{&value, 1})).finalize();
-        EXPECT_EQ(hash::Hasher(value).finalize(), expected);
-    }
+static_assert(hash::Hasher(1.25f).finalize() == 0x4b05c77f9c003738ULL);
+static_assert(hash::Hasher(-2.5).finalize() == 0xa8b9a032280d66e1ULL);
+static_assert(hash::Hasher(std::bit_cast<float>(std::uint32_t{0xffc01234})).finalize() == 0x4a98877f9ba2f898ULL);
+static_assert(hash::Hasher(std::bit_cast<double>(std::uint64_t{0x7ff8000000000123})).finalize() == 0xaa96293229a2e940ULL);
+
+TEST(PortableEncoding, FloatingPointSpecialValuesMatchGoldens) {
+    EXPECT_EQ(hash::Hasher(1.25).finalize(), 0xaaa3e93229aeb9dcULL);
+    EXPECT_EQ(hash::Hasher(-1.25).finalize(), 0xaaa3693229ade05cULL);
+    EXPECT_EQ(hash::Hasher(std::numeric_limits<double>::denorm_min()).finalize(), 0x89cd31291d2aefa4ULL);
+    EXPECT_EQ(hash::Hasher(std::numeric_limits<double>::infinity()).finalize(), 0xaab1293229b9b0f8ULL);
+    EXPECT_EQ(hash::Hasher(-std::numeric_limits<double>::infinity()).finalize(), 0xaab1a93229ba8a78ULL);
+    EXPECT_EQ(hash::Hasher(-0.0).finalize(), 0xa8c7f832281a39c5ULL);
+    EXPECT_EQ(hash::Hasher(-0.0f).finalize(), 0x4d25767f9dce13f5ULL);
+    EXPECT_EQ(hash::Hasher(std::numeric_limits<float>::quiet_NaN()).finalize(), 0x4a98877f9ba2f898ULL);
+    EXPECT_EQ(hash::Hasher(std::numeric_limits<double>::quiet_NaN()).finalize(), 0xaa96293229a2e940ULL);
 }
 
 enum class Answer : std::uint16_t { yes = 42 };
+enum class SmallAnswer : std::uint8_t { yes = 42 };
 
-TEST(HashAppend, EnumUsesUnderlyingValue) {
-    EXPECT_EQ(hash::Hasher(Answer::yes).current(), hash::Hasher(std::uint16_t{42}).current());
+TEST(PortableEncoding, EnumValueIsIndependentOfUnderlyingWidth) {
+    EXPECT_EQ(hash::Hasher(Answer::yes).current(), 0xff3add6b3789daefULL);
+    EXPECT_EQ(hash::Hasher(SmallAnswer::yes).current(), 0xff3add6b3789daefULL);
 }
 
 TEST(HashAppend, PairAndTupleAppendTheirElements) {
@@ -186,7 +233,7 @@ TEST(HashAppend, ValuelessVariantAppendsOnlyTheSentinelIndex) {
     // leaves the destination valueless.
     EXPECT_THROW(value = std::move(source), std::runtime_error);
     ASSERT_TRUE(value.valueless_by_exception());
-    EXPECT_EQ(hash::Hasher(value).finalize(), hash::Hasher(std::variant_npos).finalize());
+    EXPECT_EQ(hash::Hasher(value).finalize(), 0x8cf51a8bfca3883dULL);
 
     value.emplace<int>(42);
     EXPECT_EQ(hash::Hasher(value).finalize(), hash::Hasher(std::size_t{2}, 42).finalize());
@@ -197,10 +244,7 @@ TEST(HashAppend, ArrayAndSpanHashTheSameSequence) {
     const std::span<const int> view{values};
     EXPECT_EQ(hash::Hasher(values).current(), hash::Hasher(view).current());
 
-    hash::fnv1a expected;
-    hash::hash_append(expected, values.size());
-    expected.append_bytes(std::as_bytes(view));
-    EXPECT_EQ(hash::Hasher(view).current(), expected.current());
+    EXPECT_EQ(hash::Hasher(view).current(), 0xb981081392b03a26ULL);
 }
 
 TEST(HashAppend, SpansHashAlikeAcrossConstnessAndExtent) {
@@ -315,6 +359,8 @@ static_assert(!CanAppend<std::unique_ptr<int[]>>);
 static_assert(!CanAppend<std::shared_ptr<int[]>>);
 static_assert(!CanAppend<std::shared_ptr<void>>);
 static_assert(!CanAppend<std::weak_ptr<int>>);
+static_assert(!CanAppend<long double>);
+static_assert(!CanAppend<std::filesystem::path>);
 
 TEST(HashAppend, StringLiteralsAndArraysUseTheirContents) {
     EXPECT_EQ(hash::Hasher("a").current(), hash::Hasher("a"sv).current());
@@ -342,11 +388,13 @@ TEST(HashAppend, EmptyStringsAndSpansAppendOnlyTheLength) {
     EXPECT_EQ(hash::Hasher(std::span<const int>{}).current(), expected);
 }
 
-TEST(HashAppend, EqualPathsHashAlikeWithDifferentSeparatorSpellings) {
+TEST(HashAppend, PathsCanBeHashedAsExplicitPortableText) {
     const std::filesystem::path path("dir/file");
     const std::filesystem::path repeated_separator("dir//file");
     ASSERT_EQ(path, repeated_separator);
-    EXPECT_EQ(hash::Hasher(path).current(), hash::Hasher(repeated_separator).current());
+    EXPECT_EQ(hash::Hasher(path.lexically_normal().generic_u8string()).current(), hash::Hasher(u8"dir/file").current());
+    EXPECT_EQ(hash::Hasher(repeated_separator.lexically_normal().generic_u8string()).current(),
+              hash::Hasher(u8"dir/file").current());
 }
 
 class Record {
@@ -427,7 +475,7 @@ struct ByteCounter {
 };
 
 static_assert(hash::HashAlgorithm<ByteCounter>);
-static_assert(hash::Hasher<ByteCounter>(42, "abc"sv).current() == sizeof(int) + sizeof(std::size_t) + 3);
+static_assert(hash::Hasher<ByteCounter>(42, "abc"sv).current() == 8 + 8 + 3);
 
 struct ThrowingDefaultConstructor : ByteCounter {
     ThrowingDefaultConstructor() noexcept(false) {}
@@ -435,29 +483,29 @@ struct ThrowingDefaultConstructor : ByteCounter {
 
 static_assert(!hash::HashAlgorithm<ThrowingDefaultConstructor>);
 
-static_assert(hash::Hash<ByteCounter>{}(42) == sizeof(int) + 1000);
+static_assert(hash::Hash<ByteCounter>{}(42) == 8 + 1000);
 
 TEST(Hash, UsesSelectedAlgorithmAndItsFinalizedResult) {
     const hash::Hash<ByteCounter> function;
-    EXPECT_EQ(function(42), sizeof(int) + 1000);
-    EXPECT_EQ(function(std::pair{42, "abc"sv}), sizeof(int) + sizeof(std::size_t) + 3 + 1000);
-    EXPECT_EQ(function(42), sizeof(int) + 1000);
+    EXPECT_EQ(function(42), 8 + 1000);
+    EXPECT_EQ(function(std::pair{42, "abc"sv}), 8 + 8 + 3 + 1000);
+    EXPECT_EQ(function(42), 8 + 1000);
 }
 
 TEST(Hasher, UsesTheSelectedAlgorithmForAllOperations) {
     hash::Hasher<ByteCounter> hasher(42);
-    EXPECT_EQ(hasher.current(), sizeof(int));
-    EXPECT_EQ(hasher(true), sizeof(int) + 1);
-    EXPECT_EQ(hasher.finalize(), sizeof(int) + 1 + 1000);
+    EXPECT_EQ(hasher.current(), 8);
+    EXPECT_EQ(hasher(true), 8 + 1);
+    EXPECT_EQ(hasher.finalize(), 8 + 1 + 1000);
     hasher.reset();
     EXPECT_EQ(hasher.current(), 0U);
-    EXPECT_EQ(hasher(Record{}), sizeof(int) + sizeof(std::size_t) + "example"sv.size());
+    EXPECT_EQ(hasher(Record{}), 8 + 8 + "example"sv.size());
 }
 
 // ByteCounter is deliberately outside namespace hash. The built-in overloads
 // must remain available when dispatching recursively through a different backend.
 static_assert(hash::Hasher<ByteCounter>(std::pair{42, "abc"sv}).current() ==
-              sizeof(int) + sizeof(std::size_t) + 3);
+              8 + 8 + 3);
 
 TEST(Hasher, CustomAlgorithmHashesNestedStandardTypesAndAdlOverloads) {
     using Counter = hash::Hasher<ByteCounter>;
@@ -480,7 +528,7 @@ TEST(Hasher, CustomAlgorithmHashesNestedStandardTypesAndAdlOverloads) {
 
     constexpr std::array keys{std::optional{model::Key{7, 100}},
                               std::optional{model::Key{8, 200}}};
-    static_assert(Counter(keys).current() == sizeof(std::size_t) + 2 * (1 + sizeof(int)));
+    static_assert(Counter(keys).current() == 8 + 2 * (1 + 8));
 }
 
 TEST(Hasher, CustomAlgorithmHashesNestedVectorsAndOwningPointers) {

@@ -56,20 +56,51 @@ static_assert(hash::Hasher("a", "b").finalize() !=
               hash::Hasher("b", "a").finalize());
 ```
 
-Scalar representations are copied into byte arrays using `std::bit_cast`.
-Unpadded integral ranges use a contiguous byte view at runtime and encode each
-element during constant evaluation. Both paths use the same native byte order
-and sizes. Floating-point hashing supports unpadded IEEE binary32, binary64 and
-binary128 representations, and positive and negative zero use the same encoding.
-Other values retain their representation, including NaNs, which compare unequal.
-Padded representations, such as x87 `long double`,
-are rejected. Filesystem path hashing remains a runtime operation.
+## Portable encoding
+
+The default FNV-1a backend produces a reproducible 64-bit hash for the same
+encoded values across supported platforms and compilers. This makes it suitable
+for stable content IDs and procedural generation seeds. Use `Hasher<>::finalize()`
+for the full digest, since `Hash<>` converts it to the platform's `std::size_t`.
+
+The encoding uses eight-bit bytes and little-endian order for multibyte values:
+
+| Value | Encoding |
+| --- | --- |
+| `bool` | One byte, `0` or `1` |
+| `char`, `signed char`, `unsigned char`, `char8_t`, `std::byte` | One byte |
+| `char16_t` | Two bytes |
+| `char32_t`, `wchar_t` | Four bytes |
+| Other integral types | Eight bytes, modulo 2^64 for signed values |
+| `float`, `double` | IEEE binary32 and binary64 bits, with canonical zero and NaN representations |
+| Enum except `std::byte` | Eight-byte enumerator value, modulo 2^64 for signed values |
+| String, span, array, vector | Eight-byte element count followed by the encoded elements |
+| Optional, owning smart pointer | One-byte presence flag followed by the value if present |
+| Variant | Eight-byte alternative index (all ones when valueless), followed by the value if present |
+
+`long double` is excluded because its precision and representation vary across
+platforms. The implementation uses `std::bit_cast` for floating-point values.
+Ranges can use a contiguous runtime byte view when their memory already matches
+the portable encoding. Other values are encoded element by element, including
+during constant evaluation.
 
 String literals, `std::string`, and `std::string_view` hash alike when they
 contain the same characters. Character arrays omit one final null terminator
 and preserve embedded nulls. Use an explicit string view for a character
-pointer or to supply an exact length. Paths append the standard library's
-`std::filesystem::hash_value` result, which can vary across implementations.
+pointer or to supply an exact length. String hashing operates on code units.
+Use UTF-8 (`u8` literals or UTF-8 encoded strings) for text IDs across platforms,
+since the native wide-string encoding can differ.
+
+For filesystem paths, select a project-relative text identifier using your
+application's normalization rules. For example, hash the UTF-8 representation
+of a normalized relative path:
+
+```cpp
+auto id = hash::Hasher(asset_path.lexically_normal().generic_u8string()).finalize();
+```
+
+Path conversion happens outside the hashing operation because filesystem path
+syntax, encoding and equality depend on the platform.
 
 Vectors (including `std::vector<bool>` and custom allocators), arrays, and
 spans of either fixed or dynamic extent hash their length and elements. A
@@ -80,8 +111,13 @@ hash the current snapshot of the value. `std::shared_ptr` hashing requires runti
 evaluation in C++23.
 
 A variant hashes its alternative index followed by the value. A valueless
-variant appends `std::variant_npos` alone. An active `std::monostate` has no
-payload beyond its alternative index.
+variant appends the 64-bit all-ones sentinel alone. An active `std::monostate`
+has no payload beyond its alternative index.
+
+The default algorithm and built-in value encoders are constexpr when their
+input types support constant evaluation. Shared ownership and filesystem
+conversion require runtime operations in C++23. User-defined types and
+alternative algorithms must provide constexpr operations for compile-time hashing.
 
 With CMake, use the interface target from an existing project:
 
@@ -123,7 +159,7 @@ cmake --build build-example --config Debug
 [`examples/custom_type.cpp`](examples/custom_type.cpp).
 
 GitHub Actions builds and tests Debug and Release configurations on Linux (GCC
-and Clang), Windows (MSVC), and macOS (AppleClang).
+and Clang), Windows (MSVC x64 and x86), and macOS (AppleClang).
 
 ## Custom types
 
@@ -193,11 +229,6 @@ examples/                   Standalone usage example
 
 The independent `string_hash.hpp` helper has been removed from this project; its
 earlier implementation remains available in Git history.
-
-## Work remaining
-
-- Decide on portable byte order and size conventions. Hash values should not
-  yet be treated as a portable storage format.
 
 Reference for the byte-access work: Mateusz Pusz,
 [Type punning done right](https://train-it.eu/blog/type-punning-done-right/).
