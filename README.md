@@ -26,6 +26,21 @@ The hasher accumulates state. `current()` reads that state, `finalize()` asks th
 algorithm for its result, and `reset()` starts over. Each string or span includes
 its length, so `"aaa"sv` and the two arguments `"a"sv, "aa"sv` hash differently.
 
+Supported values can also be hashed in constant expressions:
+
+```cpp
+constexpr auto value = hash::Hasher(42, "hello").finalize();
+static_assert(hash::Hasher("a", "b").finalize() !=
+              hash::Hasher("b", "a").finalize());
+```
+
+Scalar representations are copied into byte arrays using `std::bit_cast`.
+Unpadded integral ranges use a contiguous byte view at runtime and encode each
+element during constant evaluation. Both paths use the same native byte order
+and sizes. Floating-point hashing supports unpadded IEEE binary32, binary64 and
+binary128 representations. Padded representations, such as x87 `long double`,
+are rejected. Filesystem path hashing remains a runtime operation.
+
 String literals, `std::string`, and `std::string_view` hash alike when they
 contain the same characters. Character arrays omit one final null terminator
 and preserve embedded nulls. Use an explicit string view for a character
@@ -85,7 +100,7 @@ class Record {
 
 public:
     template<class Hasher>
-    friend void hash_append(Hasher& h, const Record& record) noexcept {
+    friend constexpr void hash_append(Hasher& h, const Record& record) noexcept {
         using hash::hash_append;
         hash_append(h, record.id);
         hash_append(h, record.name);
@@ -97,7 +112,8 @@ auto value = hash::Hasher(Record{}).finalize();
 ```
 
 The overload receives the underlying algorithm. Append each member through
-`hash_append`; the algorithm's call operator consumes a byte buffer and length.
+`hash_append`. Contiguous ranges of custom types also use their element
+overloads, so padding and unrelated fields are excluded from the hash.
 
 ## Custom algorithms
 
@@ -107,7 +123,7 @@ The overload receives the underlying algorithm. Append each member through
 struct MyAlgorithm {
     using result_type = std::uint64_t;
 
-    result_type operator()(const void* data, std::size_t length) noexcept;
+    void append_bytes(std::span<const std::byte> bytes) noexcept;
     result_type current() const noexcept;
     result_type finalize() const noexcept;
     void reset() noexcept;
@@ -116,6 +132,10 @@ struct MyAlgorithm {
 
 Algorithms also need to be default-constructible. The test suite includes an
 independent byte-counting backend to check algorithm selection and forwarding.
+`append_bytes` consumes its entire buffer before returning and must accept
+empty buffers. Appending a byte sequence in several calls must produce the
+same final hash as appending it in one call. A backend with constexpr operations
+can be used during constant evaluation.
 
 ## Layout
 
@@ -131,18 +151,15 @@ earlier implementation remains available in Git history.
 
 ## Work remaining
 
-- Make byte access work during constant evaluation. The current `void*` byte
-  path prevents value hashing in `constexpr` contexts.
 - Review the standard-library overloads. In particular, vector allocator
   deduction and null smart pointers need work.
-- Review raw object representations, including padding,
-  floating-point equality, and platform-dependent byte order and sizes. Hash
-  values should not yet be treated as a portable storage format.
+- Review nested overload lookup with custom algorithms.
+- Ensure floating-point hashing agrees with equality (including signed zero).
+- Decide on portable byte order and size conventions. Hash values should not
+  yet be treated as a portable storage format.
 
 Reference for the byte-access work: Mateusz Pusz,
 [Type punning done right](https://train-it.eu/blog/type-punning-done-right/).
-This is background for the next refactor, rather than a completed constexpr
-solution.
 
 ## License
 
