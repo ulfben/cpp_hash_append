@@ -13,12 +13,14 @@
 #define CPP_HASH_APPEND_HPP
 
 #include <array>
-#include <cassert>
+#include <bit>
+#include <climits>
 #include <compare>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -35,14 +37,28 @@ namespace hash {
 // Examples of how to write hash function overloads and teach any type to hash
 //-----------------------------------------------------------------------------
 
-    // Hash arithmetic values, encoding bool as one normalized byte.
+    // Encode arithmetic values in their native byte order, without reading padding.
     template<class Hasher, typename T> requires std::is_arithmetic_v<T>
     constexpr void hash_append(Hasher& h, T n) noexcept{
         if constexpr(std::same_as<T, bool>){
-            const unsigned char byte = n ? 1 : 0;
-            h(&byte, 1);
+            const std::array bytes{n ? std::byte{1} : std::byte{0}};
+            h.append_bytes(bytes);
         } else{
-            h(&n, sizeof(n));
+            if constexpr(std::is_integral_v<T>){
+                static_assert(std::has_unique_object_representations_v<T>,
+                    "Hashing integers with padding is not supported");
+            } else{
+                using limits = std::numeric_limits<T>;
+                constexpr auto bits = sizeof(T) * CHAR_BIT;
+                // Only unpadded IEEE binary floating-point representations.
+                static_assert(limits::is_iec559 && limits::radix == 2 &&
+                    ((bits == 32 && limits::digits == 24 && limits::max_exponent == 128) ||
+                     (bits == 64 && limits::digits == 53 && limits::max_exponent == 1024) ||
+                     (bits == 128 && limits::digits == 113 && limits::max_exponent == 16384)),
+                    "Hashing this floating-point representation is not supported");
+            }
+            const auto bytes = std::bit_cast<std::array<std::byte, sizeof(T)>>(n);
+            h.append_bytes(bytes);
         }
     }
 
@@ -113,11 +129,19 @@ namespace hash {
         if(data.empty()){
             return;
         }
-        if constexpr(std::is_trivially_copyable_v<T>){
-            h(data.data(), data.size() * sizeof(T)); // For trivial types, hash the entire span at once
+        if constexpr(std::same_as<T, std::byte>){
+            h.append_bytes(data);
         } else{
+            // Unpadded integers have the same object and scalar hash representation.
+            if constexpr(std::is_integral_v<T> && !std::same_as<T, bool> &&
+                         std::has_unique_object_representations_v<T>){
+                if !consteval {
+                    h.append_bytes(std::as_bytes(data));
+                    return;
+                }
+            }
             for(const auto& elem : data){
-                hash_append(h, elem); // For non-trivial types, hash each element individually
+                hash_append(h, elem);
             }
         }
     }
@@ -161,11 +185,11 @@ namespace hash {
      * Any hash algorithm used with Hasher must satisfy these requirements
      */
     template<typename T>
-    concept HashAlgorithm = requires(T h, const void* data, std::size_t len){
+    concept HashAlgorithm = requires(T& h, const T& ch, std::span<const std::byte> bytes){
         typename T::result_type;
-        { h(data, len) } noexcept -> std::same_as<typename T::result_type>;
-        { h.current() } noexcept -> std::same_as<typename T::result_type>;
-        { h.finalize() } noexcept -> std::same_as<typename T::result_type>;  // FNV-1a does not need finalization but other algorithms might.
+        { h.append_bytes(bytes) } noexcept -> std::same_as<void>;
+        { ch.current() } noexcept -> std::same_as<typename T::result_type>;
+        { ch.finalize() } noexcept -> std::same_as<typename T::result_type>;  // FNV-1a does not need finalization but other algorithms might.
         { h.reset() } noexcept;
     };
 
@@ -180,27 +204,23 @@ namespace hash {
         using u64 = std::uint64_t;
         static constexpr u64 FNV_64_PRIME = 1099511628211ULL;
         static constexpr u64 FNV_64_OFFSET_BASIS = 14695981039346656037ULL;
-        std::size_t hash = FNV_64_OFFSET_BASIS;
+        u64 hash = FNV_64_OFFSET_BASIS;
 
     public:
         using result_type = u64;
 
         constexpr fn1va() noexcept = default;
 
-        constexpr fn1va(void const* key, std::size_t len) noexcept{
-            operator()(key, len);
+        constexpr explicit fn1va(std::span<const std::byte> bytes) noexcept{
+            append_bytes(bytes);
         }
 
-        //TODO: explore how to avoid type punning through void*, as it isn't allowed in constexpr contexts.
-        // Consider overloads, or maybe std::bit_cast?
-        constexpr result_type operator()(void const* key, std::size_t len) noexcept{
-            assert(key != nullptr);
-            auto const* data = static_cast<std::byte const*>(key);
-            for(std::size_t i = 0; i < len; ++i){
-                hash ^= std::to_integer<u64>(data[i]);
+        // Consume a chunk of bytes, including an empty chunk.
+        constexpr void append_bytes(std::span<const std::byte> bytes) noexcept{
+            for(const auto byte : bytes){
+                hash ^= std::to_integer<u64>(byte);
                 hash *= FNV_64_PRIME;
             }
-            return hash;
         }
 
         constexpr result_type current() const noexcept{ return hash; }
