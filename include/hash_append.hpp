@@ -217,6 +217,12 @@ namespace hash {
     }
 
     namespace detail {
+        // Check whether overload resolution succeeds for an individual value.
+        template<class Hasher, typename T>
+        concept HasHashAppendOverload = requires(Hasher& h, const T& value){
+            hash_append(h, value);
+        };
+
         template<class Hasher, typename T>
         constexpr void append_value(Hasher& h, const T& value) noexcept{
             // Ordinary lookup sees the complete library overload set, while
@@ -231,13 +237,14 @@ namespace hash {
      * Any hash algorithm used with Hasher must satisfy these requirements
      */
     template<typename T>
-    concept HashAlgorithm = requires(T& h, const T& ch, std::span<const std::byte> bytes){
-        typename T::result_type;
-        { h.append_bytes(bytes) } noexcept -> std::same_as<void>;
-        { ch.current() } noexcept -> std::same_as<typename T::result_type>;
-        { ch.finalize() } noexcept -> std::same_as<typename T::result_type>;  // FNV-1a does not need finalization but other algorithms might.
-        { h.reset() } noexcept;
-    };
+    concept HashAlgorithm = std::is_nothrow_default_constructible_v<T> &&
+        requires(T& h, const T& ch, std::span<const std::byte> bytes){
+            typename T::result_type;
+            { h.append_bytes(bytes) } noexcept -> std::same_as<void>;
+            { ch.current() } noexcept -> std::same_as<typename T::result_type>;
+            { ch.finalize() } noexcept -> std::same_as<typename T::result_type>;
+            { h.reset() } noexcept;
+        };
 
     /**
      * FNV-1a hash algorithm implementation
@@ -246,7 +253,7 @@ namespace hash {
      * The core feature of this class is making the algorithm stateful
      * Thus enabling hashing multiple values in sequence, including aggregate and custom types.
      */
-    class fn1va{
+    class fnv1a{
         using u64 = std::uint64_t;
         static constexpr u64 FNV_64_PRIME = 1099511628211ULL;
         static constexpr u64 FNV_64_OFFSET_BASIS = 14695981039346656037ULL;
@@ -255,9 +262,9 @@ namespace hash {
     public:
         using result_type = u64;
 
-        constexpr fn1va() noexcept = default;
+        constexpr fnv1a() noexcept = default;
 
-        constexpr explicit fn1va(std::span<const std::byte> bytes) noexcept{
+        constexpr explicit fnv1a(std::span<const std::byte> bytes) noexcept{
             append_bytes(bytes);
         }
 
@@ -269,22 +276,25 @@ namespace hash {
             }
         }
 
-        constexpr result_type current() const noexcept{ return hash; }
-        constexpr result_type finalize() const noexcept{ return current(); }
+        [[nodiscard]] constexpr result_type current() const noexcept{ return hash; }
+        [[nodiscard]] constexpr result_type finalize() const noexcept{ return current(); }
         constexpr void reset() noexcept{ hash = FNV_64_OFFSET_BASIS; }
 
         explicit constexpr operator std::size_t() const noexcept{
             return current();
         }
 
-        constexpr auto operator<=>(const fn1va& other) const noexcept = default;
+        constexpr auto operator<=>(const fnv1a& other) const noexcept = default;
     };
+
+    // Keep the original misspelled algorithm name as an alias.
+    using fn1va = fnv1a;
 
     /**
      * Generic hasher wrapper that can work with any algorithm satisfying HashAlgorithm
      * Provides a convenient interface for hashing single or multiple values
      */
-    template<HashAlgorithm Algo = fn1va>
+    template<HashAlgorithm Algo = fnv1a>
     class Hasher{
         Algo hasher{};
 
@@ -295,6 +305,7 @@ namespace hash {
 
         // Variadic constructor that immediately hashes all arguments
         template<typename... Args>
+            requires (detail::HasHashAppendOverload<Algo, Args> && ...)
         constexpr explicit Hasher(const Args&... args) noexcept{
             (detail::append_value(hasher, args), ...);
         }
@@ -304,22 +315,29 @@ namespace hash {
          * Returns current hash value after processing all arguments
          */
         template<typename... Args>
+            requires (detail::HasHashAppendOverload<Algo, Args> && ...)
         constexpr result_type operator()(const Args&... args) noexcept{
             (detail::append_value(hasher, args), ...);
             return current();
         }
 
-        constexpr result_type current() const noexcept{ return hasher.current(); }
-        constexpr result_type finalize() const noexcept{ return hasher.finalize(); }
+        [[nodiscard]] constexpr result_type current() const noexcept{ return hasher.current(); }
+        [[nodiscard]] constexpr result_type finalize() const noexcept{ return hasher.finalize(); }
         constexpr void reset() noexcept{ hasher.reset(); }
+    };
 
+    // Stateless hash function object for unordered associative containers.
+    // Each call starts with fresh algorithm state and returns a finalized hash.
+    template<HashAlgorithm Algo = fnv1a>
+        requires std::integral<typename Algo::result_type>
+    struct Hash{
+        using result_type = std::size_t;
 
-        constexpr auto operator<=>(const Hasher& other) const noexcept = default;
-        constexpr auto operator<=>(const result_type& other) const noexcept{
-            return current() <=> other;
-        }
-        constexpr operator result_type() const noexcept{
-            return current();
+        template<typename T> requires detail::HasHashAppendOverload<Algo, T>
+        [[nodiscard]] constexpr result_type operator()(const T& key) const noexcept{
+            Algo algorithm{};
+            detail::append_value(algorithm, key);
+            return static_cast<result_type>(algorithm.finalize());
         }
     };
 

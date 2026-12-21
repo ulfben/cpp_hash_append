@@ -22,14 +22,36 @@ int main() {
 }
 ```
 
-The hasher accumulates state. `current()` reads that state, `finalize()` asks the
-algorithm for its result, and `reset()` starts over. Each string or span includes
-its length, so `"aaa"sv` and the two arguments `"a"sv, "aa"sv` hash differently.
+`hash::Hasher<>` accumulates state. `current()` reads that state, `finalize()` asks
+the algorithm for its result, and `reset()` starts over. Use the result of these
+functions to compare hashes. Each string or span includes its length, so
+`"aaa"sv` and the two arguments `"a"sv, "aa"sv` hash differently.
+
+For independent keys and unordered associative containers, use `hash::Hash<>`:
+
+```cpp
+#include <hash_append.hpp>
+#include <unordered_map>
+
+int main() {
+    using Key = std::pair<int, std::string>;
+    std::unordered_map<Key, int, hash::Hash<>> counts;
+    ++counts[{42, "hello"}];
+}
+```
+
+`Hash<>` constructs a fresh algorithm for every call and returns the finalized
+result as `std::size_t`. It also accepts a custom algorithm through
+`hash::Hash<MyAlgorithm>`. Keep the fields used for hashing consistent with the
+container's equality predicate and stable while a key is in the container.
+This applies to data referenced by views and smart pointers as well. Use
+`Hasher<>` when you need the full algorithm result or incremental hashing.
 
 Supported values can also be hashed in constant expressions:
 
 ```cpp
 constexpr auto value = hash::Hasher(42, "hello").finalize();
+constexpr std::size_t key_hash = hash::Hash<>{}(42);
 static_assert(hash::Hasher("a", "b").finalize() !=
               hash::Hasher("b", "a").finalize());
 ```
@@ -113,6 +135,8 @@ class Record {
     std::string_view name = "example";
 
 public:
+    bool operator==(const Record&) const = default;
+
     template<class Hasher>
     friend constexpr void hash_append(Hasher& h, const Record& record) noexcept {
         using hash::hash_append;
@@ -125,7 +149,8 @@ public:
 auto value = hash::Hasher(Record{}).finalize();
 ```
 
-The overload receives the underlying algorithm. Append each member through
+The overload receives the underlying algorithm. The same definition works with
+`Hasher<>` and `Hash<>`. Append each member participating in equality through
 `hash_append`. Contiguous ranges of custom types also use their element
 overloads, so padding and unrelated fields are excluded from the hash. Built-in
 overloads work recursively with algorithms in other namespaces and still use
@@ -133,7 +158,9 @@ argument-dependent lookup to find custom overloads.
 
 ## Custom algorithms
 
-`hash::Hasher<Algorithm>` accepts algorithms satisfying `hash::HashAlgorithm`:
+The default algorithm is `hash::fnv1a` (the original name `hash::fn1va` is still
+an alias). `hash::Hasher<Algorithm>` accepts algorithms satisfying
+`hash::HashAlgorithm`:
 
 ```cpp
 struct MyAlgorithm {
@@ -146,8 +173,11 @@ struct MyAlgorithm {
 };
 ```
 
-Algorithms also need to be default-constructible. The test suite includes an
-independent byte-counting backend to check algorithm selection and forwarding.
+Algorithms need a default constructor that cannot throw. For `hash::Hash<Algorithm>`,
+the result type must be integral and fresh instances must produce the same result
+for a given input during the program. Wider results are converted to `std::size_t`.
+The test suite includes an independent byte-counting backend to check algorithm
+selection and forwarding.
 `append_bytes` consumes its entire buffer before returning and must accept
 empty buffers. Appending a byte sequence in several calls must produce the
 same final hash as appending it in one call. A backend with constexpr operations

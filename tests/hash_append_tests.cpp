@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 #include <memory_resource>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 
 using namespace std::string_view_literals;
 
@@ -11,24 +13,24 @@ std::uint64_t hash_append_header_smoke();
 namespace {
 
 TEST(Fnv1a, MatchesKnownByteVectors) {
-    EXPECT_EQ(hash::fn1va{}.current(), 0xcbf29ce484222325ULL);
-    EXPECT_EQ(hash::fn1va(std::span<const std::byte>{}).finalize(), 0xcbf29ce484222325ULL);
-    EXPECT_EQ(hash::fn1va(std::as_bytes(std::span{"a"sv})).finalize(), 0xaf63dc4c8601ec8cULL);
-    EXPECT_EQ(hash::fn1va(std::as_bytes(std::span{"hello"sv})).finalize(), 0xa430d84680aabd0bULL);
-    EXPECT_EQ(hash::fn1va(std::as_bytes(std::span{"foobar"sv})).finalize(), 0x85944171f73967e8ULL);
+    EXPECT_EQ(hash::fnv1a{}.current(), 0xcbf29ce484222325ULL);
+    EXPECT_EQ(hash::fnv1a(std::span<const std::byte>{}).finalize(), 0xcbf29ce484222325ULL);
+    EXPECT_EQ(hash::fnv1a(std::as_bytes(std::span{"a"sv})).finalize(), 0xaf63dc4c8601ec8cULL);
+    EXPECT_EQ(hash::fnv1a(std::as_bytes(std::span{"hello"sv})).finalize(), 0xa430d84680aabd0bULL);
+    EXPECT_EQ(hash::fnv1a(std::as_bytes(std::span{"foobar"sv})).finalize(), 0x85944171f73967e8ULL);
 }
 
 TEST(Fnv1a, AppendsByteChunksAndResets) {
-    hash::fn1va algorithm(std::as_bytes(std::span{"foo"sv}));
+    hash::fnv1a algorithm(std::as_bytes(std::span{"foo"sv}));
     algorithm.append_bytes({});
     algorithm.append_bytes(std::as_bytes(std::span{"bar"sv}));
     EXPECT_EQ(algorithm.current(), 0x85944171f73967e8ULL);
     EXPECT_EQ(algorithm.current(), algorithm.finalize());
     algorithm.reset();
-    EXPECT_EQ(algorithm.current(), hash::fn1va{}.current());
+    EXPECT_EQ(algorithm.current(), hash::fnv1a{}.current());
 }
 
-static_assert(hash::fn1va(std::array{std::byte{0x61}}).finalize() == 0xaf63dc4c8601ec8cULL);
+static_assert(hash::fnv1a(std::array{std::byte{0x61}}).finalize() == 0xaf63dc4c8601ec8cULL);
 
 TEST(Hasher, EqualStringsProduceEqualHashes) {
     EXPECT_EQ(hash::Hasher("test"sv).current(), hash::Hasher("test"sv).current());
@@ -58,9 +60,52 @@ TEST(Hasher, ResetRestoresInitialState) {
     EXPECT_EQ(hasher(42, "abc"sv), hash::Hasher(42, "abc"sv).current());
 }
 
+static_assert(!std::is_convertible_v<hash::Hasher<>, hash::Hasher<>::result_type>);
+static_assert(!std::equality_comparable<hash::Hasher<>>);
+static_assert(!std::is_invocable_v<hash::Hasher<>&, const char*>);
+static_assert(!std::is_constructible_v<hash::Hasher<>, const char*>);
+
+static_assert(std::is_empty_v<hash::Hash<>>);
+static_assert(std::is_copy_constructible_v<hash::Hash<>>);
+static_assert(!std::is_invocable_v<const hash::Hash<>&, const char*>);
+static_assert(std::same_as<decltype(hash::Hash<>{}(42)), std::size_t>);
+static_assert(hash::Hash<>{}("hello") == static_cast<std::size_t>(hash::Hasher("hello").finalize()));
+
+TEST(Hash, RepeatedCallsStartFromFreshState) {
+    const hash::Hash<> function;
+    const auto expected = static_cast<std::size_t>(hash::Hasher(42).finalize());
+    EXPECT_EQ(function(42), expected);
+    EXPECT_EQ(function("abc"sv), static_cast<std::size_t>(hash::Hasher("abc"sv).finalize()));
+    EXPECT_EQ(function(42), expected);
+}
+
+TEST(Hash, WorksWithCompositeKeysInUnorderedMap) {
+    using Key = std::pair<int, std::string>;
+    std::unordered_map<Key, int, hash::Hash<>> values;
+    values[{1, "abc"}] = 10;
+    values[{2, "abc"}] = 20;
+
+    const Key first{1, std::string("abc")};
+    EXPECT_EQ(values.at(first), 10);
+    EXPECT_EQ(values.at(Key{2, "abc"}), 20);
+    EXPECT_FALSE(values.contains(Key{3, "abc"}));
+
+    values.rehash(64);
+    EXPECT_EQ(values.at(first), 10);
+    EXPECT_EQ(values.size(), 2U);
+}
+
+TEST(Hash, EquivalentFloatingPointKeysOccupyOneSetEntry) {
+    std::unordered_set<double, hash::Hash<>> values;
+    EXPECT_TRUE(values.insert(0.0).second);
+    EXPECT_FALSE(values.insert(-0.0).second);
+    EXPECT_TRUE(values.contains(-0.0));
+    EXPECT_EQ(values.size(), 1U);
+}
+
 TEST(Hasher, BooleanUsesOneNormalizedByte) {
-    EXPECT_EQ(hash::Hasher(false).current(), hash::fn1va(std::array{std::byte{0}}).current());
-    EXPECT_EQ(hash::Hasher(true).current(), hash::fn1va(std::array{std::byte{1}}).current());
+    EXPECT_EQ(hash::Hasher(false).current(), hash::fnv1a(std::array{std::byte{0}}).current());
+    EXPECT_EQ(hash::Hasher(true).current(), hash::fnv1a(std::array{std::byte{1}}).current());
 }
 
 static_assert(hash::Hasher(false).finalize() == 0xaf63bd4c8601b7dfULL);
@@ -88,7 +133,7 @@ TEST(HashAppend, NonzeroFloatingPointValuesKeepTheirRepresentation) {
                             std::numeric_limits<double>::infinity(),
                             -std::numeric_limits<double>::infinity()};
     for (const auto& value : values) {
-        const auto expected = hash::fn1va(std::as_bytes(std::span{&value, 1})).finalize();
+        const auto expected = hash::fnv1a(std::as_bytes(std::span{&value, 1})).finalize();
         EXPECT_EQ(hash::Hasher(value).finalize(), expected);
     }
 }
@@ -152,7 +197,7 @@ TEST(HashAppend, ArrayAndSpanHashTheSameSequence) {
     const std::span<const int> view{values};
     EXPECT_EQ(hash::Hasher(values).current(), hash::Hasher(view).current());
 
-    hash::fn1va expected;
+    hash::fnv1a expected;
     hash::hash_append(expected, values.size());
     expected.append_bytes(std::as_bytes(view));
     EXPECT_EQ(hash::Hasher(view).current(), expected.current());
@@ -260,7 +305,7 @@ TEST(HashAppend, StringViewUsesACharacterSpan) {
 }
 
 template<class T>
-concept CanAppend = requires(hash::fn1va& sink, const T& value) {
+concept CanAppend = requires(hash::fnv1a& sink, const T& value) {
     hash::hash_append(sink, value);
 };
 
@@ -359,6 +404,15 @@ TEST(HashAppend, EqualCustomValuesInRangesCanDifferInIgnoredFields) {
     EXPECT_EQ(hash::Hasher(left).finalize(), hash::Hasher(std::size_t{1}, 42).finalize());
 }
 
+TEST(Hash, CustomKeyEqualityWorksWithUnorderedSet) {
+    std::unordered_set<model::Key, hash::Hash<>> keys;
+    EXPECT_TRUE(keys.insert({42, 1}).second);
+    EXPECT_FALSE(keys.insert({42, 2}).second);
+    EXPECT_TRUE(keys.contains(model::Key{42, 99}));
+    EXPECT_TRUE(keys.insert({43, 1}).second);
+    EXPECT_EQ(keys.size(), 2U);
+}
+
 // A deliberately different backend makes accidental use of FNV-1a observable.
 struct ByteCounter {
     using result_type = std::size_t;
@@ -374,6 +428,21 @@ struct ByteCounter {
 
 static_assert(hash::HashAlgorithm<ByteCounter>);
 static_assert(hash::Hasher<ByteCounter>(42, "abc"sv).current() == sizeof(int) + sizeof(std::size_t) + 3);
+
+struct ThrowingDefaultConstructor : ByteCounter {
+    ThrowingDefaultConstructor() noexcept(false) {}
+};
+
+static_assert(!hash::HashAlgorithm<ThrowingDefaultConstructor>);
+
+static_assert(hash::Hash<ByteCounter>{}(42) == sizeof(int) + 1000);
+
+TEST(Hash, UsesSelectedAlgorithmAndItsFinalizedResult) {
+    const hash::Hash<ByteCounter> function;
+    EXPECT_EQ(function(42), sizeof(int) + 1000);
+    EXPECT_EQ(function(std::pair{42, "abc"sv}), sizeof(int) + sizeof(std::size_t) + 3 + 1000);
+    EXPECT_EQ(function(42), sizeof(int) + 1000);
+}
 
 TEST(Hasher, UsesTheSelectedAlgorithmForAllOperations) {
     hash::Hasher<ByteCounter> hasher(42);
