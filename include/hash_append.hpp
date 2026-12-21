@@ -19,7 +19,6 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -33,49 +32,96 @@
 #include <vector>
 
 namespace hash {
+    static_assert(CHAR_BIT == 8, "The portable encoding requires 8-bit bytes");
+    static_assert(std::numeric_limits<std::size_t>::digits <= 64,
+        "The portable encoding stores lengths as 64-bit integers");
+
     namespace detail {
         // Define recursive dispatch after all built-in overloads are visible.
         template<class Hasher, typename T>
         constexpr void append_value(Hasher& h, const T& value) noexcept;
+
+        // Map integers and character code units to architecture-independent widths.
+        template<std::integral T>
+        constexpr auto canonical_integer(T value) noexcept{
+            if constexpr(std::same_as<T, bool> || std::same_as<T, char> ||
+                         std::same_as<T, unsigned char> || std::same_as<T, signed char> ||
+                         std::same_as<T, char8_t>){
+                return static_cast<std::uint8_t>(value);
+            } else if constexpr(std::same_as<T, char16_t>){
+                static_assert(std::numeric_limits<T>::digits == 16);
+                return static_cast<std::uint16_t>(value);
+            } else if constexpr(std::same_as<T, char32_t> || std::same_as<T, wchar_t>){
+                static_assert(std::numeric_limits<T>::digits <= 32 - std::is_signed_v<T>);
+                return static_cast<std::uint32_t>(value);
+            } else{
+                static_assert(std::numeric_limits<T>::digits <= 64 - std::is_signed_v<T>);
+                return static_cast<std::uint64_t>(value);
+            }
+        }
+
+        template<class Hasher, std::unsigned_integral UInt>
+        constexpr void append_little_endian(Hasher& h, UInt value) noexcept{
+            std::array<std::byte, sizeof(UInt)> bytes{};
+            for(auto& byte : bytes){
+                byte = static_cast<std::byte>(value & UInt{0xff});
+                value >>= 8;
+            }
+            h.append_bytes(bytes);
+        }
+
+        template<std::unsigned_integral UInt>
+        constexpr UInt canonical_float_bits(UInt bits, UInt infinity, UInt quiet_nan) noexcept{
+            // Strip the sign for classification. All zeros and NaNs have one encoding.
+            const auto magnitude = bits & (std::numeric_limits<UInt>::max() >> 1);
+            if(magnitude == 0){
+                return UInt{0};
+            }
+            return magnitude > infinity ? quiet_nan : bits;
+        }
     }
 
 //-----------------------------------------------------------------------------
 // Examples of how to write hash function overloads and teach any type to hash
 //-----------------------------------------------------------------------------
 
-    // Encode arithmetic values in their native byte order, without reading padding.
-    template<class Hasher, typename T> requires std::is_arithmetic_v<T>
+    // Integers use fixed encoding widths, in little-endian order.
+    template<class Hasher, std::integral T>
     constexpr void hash_append(Hasher& h, T n) noexcept{
-        if constexpr(std::same_as<T, bool>){
-            const std::array bytes{n ? std::byte{1} : std::byte{0}};
-            h.append_bytes(bytes);
+        detail::append_little_endian(h, detail::canonical_integer(n));
+    }
+
+    // IEEE binary32 and binary64 are the portable floating-point representations.
+    template<class Hasher, typename T> requires (std::same_as<T, float> || std::same_as<T, double>)
+    constexpr void hash_append(Hasher& h, T n) noexcept{
+        using limits = std::numeric_limits<T>;
+        static_assert(limits::is_iec559 && limits::radix == 2);
+        static_assert(std::endian::native == std::endian::little ||
+                      std::endian::native == std::endian::big);
+        if constexpr(std::same_as<T, float>){
+            static_assert(sizeof(T) == 4 && limits::digits == 24 && limits::max_exponent == 128);
+            const auto bits = detail::canonical_float_bits<std::uint32_t>(
+                std::bit_cast<std::uint32_t>(n), 0x7f800000, 0x7fc00000);
+            detail::append_little_endian(h, bits);
         } else{
-            if constexpr(std::is_integral_v<T>){
-                static_assert(std::has_unique_object_representations_v<T>,
-                    "Hashing integers with padding is not supported");
-            } else{
-                using limits = std::numeric_limits<T>;
-                constexpr auto bits = sizeof(T) * CHAR_BIT;
-                // Only unpadded IEEE binary floating-point representations.
-                static_assert(limits::is_iec559 && limits::radix == 2 &&
-                    ((bits == 32 && limits::digits == 24 && limits::max_exponent == 128) ||
-                     (bits == 64 && limits::digits == 53 && limits::max_exponent == 1024) ||
-                     (bits == 128 && limits::digits == 113 && limits::max_exponent == 16384)),
-                    "Hashing this floating-point representation is not supported");
-                // Positive and negative zero compare equal but have different bits.
-                if(n == T{0}){
-                    n = T{0};
-                }
-            }
-            const auto bytes = std::bit_cast<std::array<std::byte, sizeof(T)>>(n);
-            h.append_bytes(bytes);
+            static_assert(sizeof(T) == 8 && limits::digits == 53 && limits::max_exponent == 1024);
+            const auto bits = detail::canonical_float_bits<std::uint64_t>(
+                std::bit_cast<std::uint64_t>(n), 0x7ff0000000000000ULL, 0x7ff8000000000000ULL);
+            detail::append_little_endian(h, bits);
         }
     }
 
     // enums
     template<class Hasher, typename E> requires std::is_enum_v<E>
     constexpr void hash_append(Hasher& h, E e) noexcept{
-        detail::append_value(h, std::to_underlying(e));
+        if constexpr(std::same_as<E, std::byte>){
+            detail::append_little_endian(h, std::to_integer<std::uint8_t>(e));
+        } else{
+            using Underlying = std::underlying_type_t<E>;
+            static_assert(std::numeric_limits<Underlying>::digits <= 64 - std::is_signed_v<Underlying>);
+            // Enum representation can vary even for the same enumerator value.
+            detail::append_little_endian(h, static_cast<std::uint64_t>(std::to_underlying(e)));
+        }
     }
 
     // std::pair
@@ -111,13 +157,14 @@ namespace hash {
     // std::variant: append its index and the value, if one is present.
     template<class Hasher, typename... Types>
     constexpr void hash_append(Hasher& h, const std::variant<Types...>& v) noexcept{
-        const std::size_t idx = v.index();
-        detail::append_value(h, idx);
-        if(!v.valueless_by_exception()){
-            std::visit([&h](const auto& value){
-                detail::append_value(h, value);
-                }, v);
+        if(v.valueless_by_exception()){
+            detail::append_value(h, std::numeric_limits<std::uint64_t>::max());
+            return;
         }
+        detail::append_value(h, static_cast<std::uint64_t>(v.index()));
+        std::visit([&h](const auto& value){
+            detail::append_value(h, value);
+            }, v);
     }
 
     // Owning pointers to single objects encode presence and pointee value.
@@ -141,31 +188,29 @@ namespace hash {
         }
     }
 
-    // Use the standard library's equality-compatible path hash.
-    template<class Hasher, std::same_as<std::filesystem::path> Path>
-    void hash_append(Hasher& h, const Path& path) noexcept{
-        detail::append_value(h, std::filesystem::hash_value(path));
-    }
-
     // Hash overload for contiguous containers using std::span
     // Works with any contiguous container (array, vector, string, etc.)
     template<class Hasher, typename T, std::size_t Extent>
         requires (!std::is_volatile_v<T>)
     constexpr void hash_append(Hasher& h, std::span<T, Extent> data) noexcept{
         using Element = std::remove_const_t<T>;
-        detail::append_value(h, data.size()); //size prefix to disambiguate "aa"+"a" from "aaa"
+        detail::append_value(h, static_cast<std::uint64_t>(data.size())); // fixed-width size prefix
         if(data.empty()){
             return;
         }
         if constexpr(std::same_as<Element, std::byte>){
             h.append_bytes(data);
         } else{
-            // Unpadded integers have the same object and scalar hash representation.
-            if constexpr(std::is_integral_v<Element> && !std::same_as<Element, bool> &&
-                         std::has_unique_object_representations_v<Element>){
-                if !consteval {
-                    h.append_bytes(std::as_bytes(data));
-                    return;
+            // Read memory directly only when it already matches the portable encoding.
+            if constexpr(std::integral<Element> && !std::same_as<Element, bool>){
+                using Encoded = decltype(detail::canonical_integer(Element{}));
+                if constexpr(sizeof(Element) == sizeof(Encoded) &&
+                             std::has_unique_object_representations_v<Element> &&
+                             (sizeof(Element) == 1 || std::endian::native == std::endian::little)){
+                    if !consteval {
+                        h.append_bytes(std::as_bytes(data));
+                        return;
+                    }
                 }
             }
             for(const auto& elem : data){
@@ -186,7 +231,7 @@ namespace hash {
     constexpr void hash_append(Hasher& h, const std::vector<T, Allocator>& vec) noexcept{
         if constexpr(std::same_as<T, bool>){
             // vector<bool> stores bits through proxies, so it has no bool span.
-            detail::append_value(h, static_cast<std::size_t>(vec.size()));
+            detail::append_value(h, static_cast<std::uint64_t>(vec.size()));
             for(const bool value : vec){
                 detail::append_value(h, value);
             }
