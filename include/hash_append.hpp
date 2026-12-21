@@ -104,24 +104,40 @@ namespace hash {
         }
     }
 
-    // std::variant
-    // Hashes the index of the active alternative and its value
+    // std::monostate has a single possible value and no payload.
+    template<class Hasher>
+    constexpr void hash_append(Hasher&, const std::monostate&) noexcept{}
+
+    // std::variant: append its index and the value, if one is present.
     template<class Hasher, typename... Types>
     constexpr void hash_append(Hasher& h, const std::variant<Types...>& v) noexcept{
         const std::size_t idx = v.index();
         detail::append_value(h, idx);
-        std::visit([&h](const auto& value){
-            detail::append_value(h, value);
-            }, v);
+        if(!v.valueless_by_exception()){
+            std::visit([&h](const auto& value){
+                detail::append_value(h, value);
+                }, v);
+        }
     }
 
-    // std::unique_ptr
+    // Owning pointers to single objects encode presence and pointee value.
     template<class Hasher, typename T, typename Deleter>
+        requires (std::is_object_v<T> && !std::is_array_v<T>)
     constexpr void hash_append(Hasher& h, const std::unique_ptr<T, Deleter>& ptr) noexcept{
-        if(ptr){
+        const bool has_value = static_cast<bool>(ptr);
+        detail::append_value(h, has_value);
+        if(has_value){
             detail::append_value(h, *ptr);
-        } else{
-            detail::append_value(h, nullptr);
+        }
+    }
+
+    template<class Hasher, typename T>
+        requires (std::is_object_v<T> && !std::is_array_v<T>)
+    void hash_append(Hasher& h, const std::shared_ptr<T>& ptr) noexcept{
+        const bool has_value = static_cast<bool>(ptr);
+        detail::append_value(h, has_value);
+        if(has_value){
+            detail::append_value(h, *ptr);
         }
     }
 
@@ -133,18 +149,20 @@ namespace hash {
 
     // Hash overload for contiguous containers using std::span
     // Works with any contiguous container (array, vector, string, etc.)
-    template<class Hasher, typename T>
-    constexpr void hash_append(Hasher& h, std::span<const T> data) noexcept{
+    template<class Hasher, typename T, std::size_t Extent>
+        requires (!std::is_volatile_v<T>)
+    constexpr void hash_append(Hasher& h, std::span<T, Extent> data) noexcept{
+        using Element = std::remove_const_t<T>;
         detail::append_value(h, data.size()); //size prefix to disambiguate "aa"+"a" from "aaa"
         if(data.empty()){
             return;
         }
-        if constexpr(std::same_as<T, std::byte>){
+        if constexpr(std::same_as<Element, std::byte>){
             h.append_bytes(data);
         } else{
             // Unpadded integers have the same object and scalar hash representation.
-            if constexpr(std::is_integral_v<T> && !std::same_as<T, bool> &&
-                         std::has_unique_object_representations_v<T>){
+            if constexpr(std::is_integral_v<Element> && !std::same_as<Element, bool> &&
+                         std::has_unique_object_representations_v<Element>){
                 if !consteval {
                     h.append_bytes(std::as_bytes(data));
                     return;
@@ -165,8 +183,16 @@ namespace hash {
 
     // std::vector
     template<class Hasher, typename T, typename Allocator>
-    constexpr void hash_append(Hasher& h, const std::vector<T>& vec) noexcept{
-        detail::append_value(h, std::span<const T>{vec});
+    constexpr void hash_append(Hasher& h, const std::vector<T, Allocator>& vec) noexcept{
+        if constexpr(std::same_as<T, bool>){
+            // vector<bool> stores bits through proxies, so it has no bool span.
+            detail::append_value(h, static_cast<std::size_t>(vec.size()));
+            for(const bool value : vec){
+                detail::append_value(h, value);
+            }
+        } else{
+            detail::append_value(h, std::span<const T>{vec});
+        }
     }
 
     // all specialization of basic_string_view

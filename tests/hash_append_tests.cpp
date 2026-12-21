@@ -1,6 +1,8 @@
 #include <hash_append.hpp>
 
 #include <gtest/gtest.h>
+#include <memory_resource>
+#include <stdexcept>
 
 using namespace std::string_view_literals;
 
@@ -116,6 +118,35 @@ TEST(HashAppend, VariantIncludesAlternativeIndex) {
     EXPECT_EQ(hash::Hasher(text).current(), hash::Hasher(std::size_t{1}, "abc"sv).current());
 }
 
+TEST(HashAppend, MonostateHasNoPayload) {
+    const std::variant<std::monostate, int> value;
+    EXPECT_EQ(hash::Hasher(std::monostate{}).finalize(), hash::Hasher{}.finalize());
+    EXPECT_EQ(hash::Hasher(value).finalize(), hash::Hasher(std::size_t{0}).finalize());
+}
+
+struct ThrowingMove {
+    ThrowingMove() = default;
+    ThrowingMove(ThrowingMove&&) { throw std::runtime_error("move construction failed"); }
+    ThrowingMove& operator=(ThrowingMove&&) noexcept = default;
+
+    template<class Hasher>
+    friend constexpr void hash_append(Hasher&, const ThrowingMove&) noexcept {}
+};
+
+TEST(HashAppend, ValuelessVariantAppendsOnlyTheSentinelIndex) {
+    using Variant = std::variant<std::monostate, ThrowingMove, int>;
+    Variant value;
+    Variant source(std::in_place_type<ThrowingMove>);
+    // A throwing move construction during a type-changing move assignment
+    // leaves the destination valueless.
+    EXPECT_THROW(value = std::move(source), std::runtime_error);
+    ASSERT_TRUE(value.valueless_by_exception());
+    EXPECT_EQ(hash::Hasher(value).finalize(), hash::Hasher(std::variant_npos).finalize());
+
+    value.emplace<int>(42);
+    EXPECT_EQ(hash::Hasher(value).finalize(), hash::Hasher(std::size_t{2}, 42).finalize());
+}
+
 TEST(HashAppend, ArrayAndSpanHashTheSameSequence) {
     const std::array values{1, 2, 3};
     const std::span<const int> view{values};
@@ -126,6 +157,75 @@ TEST(HashAppend, ArrayAndSpanHashTheSameSequence) {
     expected.append_bytes(std::as_bytes(view));
     EXPECT_EQ(hash::Hasher(view).current(), expected.current());
 }
+
+TEST(HashAppend, SpansHashAlikeAcrossConstnessAndExtent) {
+    std::array values{1, 2, 3};
+    const auto expected = hash::Hasher(values).finalize();
+    EXPECT_EQ(hash::Hasher(std::span{values}).finalize(), expected);
+    EXPECT_EQ(hash::Hasher(std::span{std::as_const(values)}).finalize(), expected);
+    EXPECT_EQ(hash::Hasher(std::span<int>{values}).finalize(), expected);
+    EXPECT_EQ(hash::Hasher(std::span<const int>{values}).finalize(), expected);
+    EXPECT_EQ(hash::Hasher(std::span{values}.subspan<1, 2>()).finalize(),
+              hash::Hasher(std::array{2, 3}).finalize());
+    EXPECT_EQ(hash::Hasher(std::span<int, 0>{}).finalize(), hash::Hasher(std::size_t{0}).finalize());
+
+    std::array bytes{std::byte{1}, std::byte{255}};
+    EXPECT_EQ(hash::Hasher(std::span{bytes}).finalize(), hash::Hasher(bytes).finalize());
+}
+
+static_assert([] {
+    std::array values{1, 2, 3};
+    return hash::Hasher(std::span{values}).finalize() == hash::Hasher(values).finalize();
+}());
+
+TEST(HashAppend, VectorsUseTheSameEncodingWithDifferentAllocators) {
+    const std::array values{1, 2, 3};
+    const auto expected = hash::Hasher(values).finalize();
+    const std::vector<int> ordinary{1, 2, 3};
+    std::pmr::monotonic_buffer_resource resource;
+    const std::pmr::vector<int> custom({1, 2, 3}, &resource);
+    EXPECT_EQ(hash::Hasher(ordinary).finalize(), expected);
+    EXPECT_EQ(hash::Hasher(custom).finalize(), expected);
+    EXPECT_EQ(hash::Hasher(std::vector<int>{}).finalize(), hash::Hasher(std::size_t{0}).finalize());
+
+    const std::vector<std::string> strings{"abc", "de"};
+    EXPECT_EQ(hash::Hasher(strings).finalize(), hash::Hasher(std::array{"abc"sv, "de"sv}).finalize());
+}
+
+TEST(HashAppend, VectorBoolEncodesEachValueAsOneByte) {
+    const std::vector<bool> bits{true, false, true};
+    std::pmr::monotonic_buffer_resource resource;
+    const std::pmr::vector<bool> custom({true, false, true}, &resource);
+    const auto expected = hash::Hasher(std::size_t{3}, true, false, true).finalize();
+    EXPECT_EQ(hash::Hasher(bits).finalize(), expected);
+    EXPECT_EQ(hash::Hasher(custom).finalize(), expected);
+    EXPECT_EQ(hash::Hasher(bits).finalize(), hash::Hasher(std::array{true, false, true}).finalize());
+    EXPECT_EQ(hash::Hasher(std::vector<bool>{}).finalize(), hash::Hasher(std::size_t{0}).finalize());
+}
+
+static_assert(hash::Hasher(std::vector{1, 2, 3}).finalize() == hash::Hasher(std::array{1, 2, 3}).finalize());
+
+TEST(HashAppend, OwningSmartPointersHashPresenceAndTheirPointee) {
+    const auto empty = hash::Hasher(false).finalize();
+    const auto present = hash::Hasher(true, 42).finalize();
+    EXPECT_EQ(hash::Hasher(std::unique_ptr<int>{}).finalize(), empty);
+    EXPECT_EQ(hash::Hasher(std::shared_ptr<int>{}).finalize(), empty);
+    EXPECT_EQ(hash::Hasher(std::make_unique<int>(42)).finalize(), present);
+    EXPECT_EQ(hash::Hasher(std::make_shared<int>(42)).finalize(), present);
+    EXPECT_NE(hash::Hasher(std::make_unique<bool>(false)).finalize(), empty);
+    EXPECT_NE(hash::Hasher(std::make_shared<bool>(false)).finalize(), empty);
+
+    const auto owner = std::make_shared<int>(42);
+    const std::shared_ptr<int> null_alias(owner, nullptr);
+    EXPECT_EQ(hash::Hasher(null_alias).finalize(), empty);
+
+    const auto nested = std::make_unique<std::vector<std::string_view>>(
+        std::initializer_list<std::string_view>{"abc"sv, "de"sv});
+    EXPECT_EQ(hash::Hasher(nested).finalize(), hash::Hasher(true, std::array{"abc"sv, "de"sv}).finalize());
+}
+
+static_assert(hash::Hasher(std::unique_ptr<int>{}).finalize() == hash::Hasher(false).finalize());
+static_assert(hash::Hasher(std::make_unique<int>(42)).finalize() == hash::Hasher(true, 42).finalize());
 
 TEST(Hasher, ConstantAndRuntimeScalarAndRangeEncodingsAgree) {
     constexpr auto expected = hash::Hasher(
@@ -166,6 +266,10 @@ concept CanAppend = requires(hash::fn1va& sink, const T& value) {
 
 static_assert(!CanAppend<const char*>);
 static_assert(!CanAppend<int*>);
+static_assert(!CanAppend<std::unique_ptr<int[]>>);
+static_assert(!CanAppend<std::shared_ptr<int[]>>);
+static_assert(!CanAppend<std::shared_ptr<void>>);
+static_assert(!CanAppend<std::weak_ptr<int>>);
 
 TEST(HashAppend, StringLiteralsAndArraysUseTheirContents) {
     EXPECT_EQ(hash::Hasher("a").current(), hash::Hasher("a"sv).current());
@@ -308,6 +412,13 @@ TEST(Hasher, CustomAlgorithmHashesNestedStandardTypesAndAdlOverloads) {
     constexpr std::array keys{std::optional{model::Key{7, 100}},
                               std::optional{model::Key{8, 200}}};
     static_assert(Counter(keys).current() == sizeof(std::size_t) + 2 * (1 + sizeof(int)));
+}
+
+TEST(Hasher, CustomAlgorithmHashesNestedVectorsAndOwningPointers) {
+    using Counter = hash::Hasher<ByteCounter>;
+    const auto nested = std::make_shared<std::vector<std::optional<std::string_view>>>(
+        std::initializer_list<std::optional<std::string_view>>{"abc"sv, std::nullopt});
+    EXPECT_EQ(Counter(nested).finalize(), Counter(true, std::size_t{2}, true, "abc"sv, false).finalize());
 }
 
 TEST(Integration, HeaderWorksInMultipleTranslationUnits) {
