@@ -38,7 +38,9 @@ Scalar representations are copied into byte arrays using `std::bit_cast`.
 Unpadded integral ranges use a contiguous byte view at runtime and encode each
 element during constant evaluation. Both paths use the same native byte order
 and sizes. Floating-point hashing supports unpadded IEEE binary32, binary64 and
-binary128 representations. Padded representations, such as x87 `long double`,
+binary128 representations, and positive and negative zero use the same encoding.
+Other values retain their representation, including NaNs, which compare unequal.
+Padded representations, such as x87 `long double`,
 are rejected. Filesystem path hashing remains a runtime operation.
 
 String literals, `std::string`, and `std::string_view` hash alike when they
@@ -113,7 +115,9 @@ auto value = hash::Hasher(Record{}).finalize();
 
 The overload receives the underlying algorithm. Append each member through
 `hash_append`. Contiguous ranges of custom types also use their element
-overloads, so padding and unrelated fields are excluded from the hash.
+overloads, so padding and unrelated fields are excluded from the hash. Built-in
+overloads work recursively with algorithms in other namespaces and still use
+argument-dependent lookup to find custom overloads.
 
 ## Custom algorithms
 
@@ -153,8 +157,6 @@ earlier implementation remains available in Git history.
 
 - Review the standard-library overloads. In particular, vector allocator
   deduction and null smart pointers need work.
-- Review nested overload lookup with custom algorithms.
-- Ensure floating-point hashing agrees with equality (including signed zero).
 - Decide on portable byte order and size conventions. Hash values should not
   yet be treated as a portable storage format.
 
