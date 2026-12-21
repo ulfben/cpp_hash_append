@@ -158,9 +158,8 @@ argument-dependent lookup to find custom overloads.
 
 ## Custom algorithms
 
-The default algorithm is `hash::fnv1a` (the original name `hash::fn1va` is still
-an alias). `hash::Hasher<Algorithm>` accepts algorithms satisfying
-`hash::HashAlgorithm`:
+The default algorithm is `hash::fnv1a`. `hash::Hasher<Algorithm>` accepts
+algorithms satisfying `hash::HashAlgorithm`:
 
 ```cpp
 struct MyAlgorithm {

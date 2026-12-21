@@ -287,9 +287,6 @@ namespace hash {
         constexpr auto operator<=>(const fnv1a& other) const noexcept = default;
     };
 
-    // Keep the original misspelled algorithm name as an alias.
-    using fn1va = fnv1a;
-
     /**
      * Generic hasher wrapper that can work with any algorithm satisfying HashAlgorithm
      * Provides a convenient interface for hashing single or multiple values
