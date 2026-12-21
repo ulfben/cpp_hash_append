@@ -49,6 +49,18 @@ and preserve embedded nulls. Use an explicit string view for a character
 pointer or to supply an exact length. Paths append the standard library's
 `std::filesystem::hash_value` result, which can vary across implementations.
 
+Vectors (including `std::vector<bool>` and custom allocators), arrays, and
+spans of either fixed or dynamic extent hash their length and elements. A
+`std::unique_ptr<T>` or `std::shared_ptr<T>` to a single object hashes a presence
+flag followed by the pointed-to value when present. To hash an owned array,
+provide a span with the element count. For a `std::weak_ptr`, lock it first to
+hash the current snapshot of the value. `std::shared_ptr` hashing requires runtime
+evaluation in C++23.
+
+A variant hashes its alternative index followed by the value. A valueless
+variant appends `std::variant_npos` alone. An active `std::monostate` has no
+payload beyond its alternative index.
+
 With CMake, use the interface target from an existing project:
 
 ```cmake
@@ -155,8 +167,6 @@ earlier implementation remains available in Git history.
 
 ## Work remaining
 
-- Review the standard-library overloads. In particular, vector allocator
-  deduction and null smart pointers need work.
 - Decide on portable byte order and size conventions. Hash values should not
   yet be treated as a portable storage format.
 
